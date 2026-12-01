@@ -5,10 +5,10 @@ import { createServer } from 'http';
 import { parse } from 'url';
 import next from 'next';
 import { Server as SocketIOServer } from 'socket.io';
-import OpenAI from 'openai';
 import type { ServerToClientEvents, ClientToServerEvents, InterServerEvents, SocketData } from './src/app/types';
 import { env, ensureEnvInitialized } from './src/config/env';
 import { createModuleLogger } from './src/lib/logger';
+import { createSocketAuthMiddleware } from './src/lib/socketAuth';
 
 // Initialize server in async IIFE to wait for env initialization
 (async () => {
@@ -24,10 +24,6 @@ import { createModuleLogger } from './src/lib/logger';
   // Initialize Next.js
   const app = next({ dev, hostname, port });
   const handle = app.getRequestHandler();
-
-  const openai = new OpenAI({
-    apiKey: env.OPENAI_API_KEY || '',
-  });
 
 // In-memory session store (simple implementation for the integrated server)
 interface Session {
@@ -229,6 +225,15 @@ app.prepare().then(() => {
     pingInterval: 60 * 1000        // 1 minute
   });
 
+  // Require a signed-in user for every socket connection.
+  // Socket.IO traffic bypasses Next.js middleware (src/middleware.ts), and the
+  // CORS origin check above only stops other websites' browser scripts — a
+  // non-browser client can send any Origin. This verifies the NextAuth session
+  // cookie on the handshake and records the user on socket.data.userEmail,
+  // which handlers below use for identity and permission checks.
+  // (The development auth bypass still works outside production.)
+  io.use(createSocketAuthMiddleware());
+
   // Helper function to create a new session
   const createNewSession = (sessionId: string) => {
     const session: Session = {
@@ -243,7 +248,23 @@ app.prepare().then(() => {
   };
 
   io.on('connection', async (socket) => {
-    logger.info({ socketId: socket.id }, 'Client connected');
+    logger.info({ socketId: socket.id, userEmail: socket.data.userEmail }, 'Client connected');
+
+    // Permission checks for this socket. Identity comes only from
+    // socket.data.userEmail (set by the handshake auth middleware).
+    const { canRunAdminAgent, createExperienceAccessChecker } = await import('./src/lib/socketAuthorization');
+    const canUseExperience = createExperienceAccessChecker(() => socket.data.userEmail);
+    const denyUnauthorizedTool = (callId: string, experienceId: unknown) => {
+      logger.warn(
+        { socketId: socket.id, userEmail: socket.data.userEmail, experienceId },
+        'Socket event denied: no access to experience'
+      );
+      socket.emit('tool.response', {
+        callId,
+        status: 'error',
+        data: { error: 'You do not have access to this experience' }
+      });
+    };
 
     // Handle session restoration - sessions should only be created through the /play/ route
     // The socket server should ONLY adopt existing session IDs, never create new ones
@@ -281,8 +302,20 @@ app.prepare().then(() => {
       } : null
     });
 
-    // Sync notes on connection if we have both sessionId and experienceId
-    const existingExperienceId = socket.handshake.auth.experienceId;
+    // Sync notes on connection if we have both sessionId and experienceId.
+    // Only adopt the client's experienceId if the signed-in user may play it.
+    const requestedExperienceId = socket.handshake.auth.experienceId;
+    let existingExperienceId: string | undefined;
+    if (requestedExperienceId) {
+      if (await canUseExperience(requestedExperienceId)) {
+        existingExperienceId = requestedExperienceId;
+      } else {
+        logger.warn(
+          { socketId: socket.id, userEmail: socket.data.userEmail, experienceId: requestedExperienceId },
+          'Ignoring handshake experienceId: no access to experience'
+        );
+      }
+    }
     const sessionIdForSync = socket.data.sessionId;
     if (sessionIdForSync && existingExperienceId) {
       socket.data.experienceId = existingExperienceId;
@@ -327,67 +360,9 @@ app.prepare().then(() => {
       })();
     }
 
-    // Handle incoming messages
-    socket.on('client:message', async (data: { message: string | object }) => {
-      logger.debug({ data }, 'Received raw message');
-      let parsed: any;
-      try {
-        parsed = typeof data.message === 'string' ? JSON.parse(data.message) : data.message;
-        logger.debug({
-          type: parsed.type,
-          session: parsed.session
-        }, 'Parsed message');
-      } catch (err) {
-        logger.error({ err, message: data.message }, 'Failed to parse message');
-        return;
-      }
-
-      if (parsed.type === 'session.update') {
-        if (socket.data.sessionId) {
-          const currentSession = sessionStore.get(socket.data.sessionId);
-          logger.debug({
-            sessionId: socket.data.sessionId,
-            currentData: currentSession?.data,
-            newData: parsed.session
-          }, 'Updating session data');
-          
-          sessionStore.update(socket.data.sessionId, {
-            data: {
-              ...currentSession?.data,
-              ...parsed.session
-            }
-          });
-        } else {
-          logger.error('No session ID found for update');
-        }
-      }
-
-      if (parsed.type === 'conversation.item.create') {
-        const userText = parsed.item.content[0]?.text;
-        if (!userText) return;
-
-        try {
-          const sessionData = socket.data.sessionId ? sessionStore.get(socket.data.sessionId)?.data : null;
-          
-          const stream = openai.responses.stream({
-            model: sessionData?.model,
-            instructions: sessionData?.instructions,
-            temperature: sessionData?.temperature !== undefined ? sessionData.temperature : 0.7,
-            tools: sessionData?.tools,
-            input: userText,
-            stream: true,
-            text: { format: { type: "text" } }
-          });
-
-          for await (const event of stream) {
-            socket.emit('server:message', event);
-          }
-        } catch (err) {
-          logger.error(err, 'OpenAI Responses API streaming error');
-        }
-        return;
-      }
-    });
+    // Note: the former 'client:message' handler (OpenAI Responses API proxy)
+    // was removed. No client used it, and it let any connected client run
+    // arbitrary prompts on any model with the server's OpenAI key.
 
     // Import the request manager
     const { getToolRequestManager, cleanupToolRequestManager } = await import('./src/app/lib/tools/server/ToolRequestManager');
@@ -438,6 +413,12 @@ app.prepare().then(() => {
         // Get sessionId and experienceId from socket data or event data
         const sessionId = socket.data.sessionId || data.sessionId;
         const experienceId = data.experienceId || socket.data.experienceId;
+
+        // The signed-in user must have access to the experience the tool acts on.
+        if (experienceId && !(await canUseExperience(experienceId))) {
+          denyUnauthorizedTool(data.callId, experienceId);
+          return;
+        }
         
         // Build the context based on what's available
         let context: any;
@@ -607,8 +588,9 @@ app.prepare().then(() => {
           const delegationId = `del_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
           try {
             const { executeBackendAgentViaSocket } = await import('./src/app/lib/backend-agent-socket');
-            const userInfo = socket.handshake.auth.userEmail
-              ? { name: socket.handshake.auth.userName || null, email: socket.handshake.auth.userEmail }
+            // Authorship comes from the authenticated identity, not client-supplied fields.
+            const userInfo = socket.data.userEmail
+              ? { name: socket.data.userName || null, email: socket.data.userEmail }
               : undefined;
 
             await executeBackendAgentViaSocket({
@@ -715,14 +697,20 @@ app.prepare().then(() => {
         agentType: data.agentType, 
         delegationId: data.delegationId 
       }, 'Received agent.delegate from client');
+
+      // The signed-in user must have access to the experience being delegated in.
+      if (!(await canUseExperience(data.experienceId))) {
+        denyUnauthorizedTool(data.callId, data.experienceId);
+        return;
+      }
       
       try {
         // Import backend agent execution logic
         const { executeBackendAgentViaSocket } = await import('./src/app/lib/backend-agent-socket');
         
-        // Extract user info from socket handshake auth for authorship tracking
-        const userInfo = socket.handshake.auth.userEmail
-          ? { name: socket.handshake.auth.userName || null, email: socket.handshake.auth.userEmail }
+        // Authorship comes from the authenticated identity, not client-supplied fields.
+        const userInfo = socket.data.userEmail
+          ? { name: socket.data.userName || null, email: socket.data.userEmail }
           : undefined;
 
         // Execute backend agent with socket context
@@ -757,6 +745,24 @@ app.prepare().then(() => {
     socket.on('agent.run', async (data, ack) => {
       const { runId, experienceId, sessionId, agentKey, taskDescription, artifactIds, classId } = data;
       logger.debug({ runId, experienceId, agentKey }, 'Received agent.run from client');
+
+      // Admin agents (analytics) require the same permission as the
+      // /api/analytics routes: managing classes for this experience.
+      if (!(await canRunAdminAgent(socket.data.userEmail, experienceId))) {
+        logger.warn(
+          { socketId: socket.id, userEmail: socket.data.userEmail, experienceId, agentKey },
+          'agent.run denied: user cannot manage this experience'
+        );
+        socket.emit('agent.run:complete', {
+          runId,
+          status: 'error',
+          error: 'You do not have permission to run this agent',
+        });
+        if (typeof ack === 'function') {
+          ack({ received: true });
+        }
+        return;
+      }
 
       try {
         const { executeBackendAgent } = await import('./src/app/lib/backend-agent-core');
