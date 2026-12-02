@@ -9,6 +9,7 @@
 
 import { createModuleLogger } from '@/lib/logger';
 import { env } from '@/config/env';
+import { internalApiHeaders } from '@/lib/internalApiAuth';
 
 const logger = createModuleLogger('backend-agent-delegation-status');
 
@@ -66,6 +67,7 @@ export class DelegationStatusManager {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...internalApiHeaders(),
         },
         body: JSON.stringify({ 
           sessionId, 
@@ -130,6 +132,7 @@ export class DelegationStatusManager {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...internalApiHeaders(),
         },
         body: JSON.stringify({ 
           sessionId, 

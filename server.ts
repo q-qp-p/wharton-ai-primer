@@ -9,6 +9,7 @@ import type { ServerToClientEvents, ClientToServerEvents, InterServerEvents, Soc
 import { env, ensureEnvInitialized } from './src/config/env';
 import { createModuleLogger } from './src/lib/logger';
 import { createSocketAuthMiddleware } from './src/lib/socketAuth';
+import { ensureInternalApiSecret, isInternalApiRequest } from './src/lib/internalApiAuth';
 
 // Initialize server in async IIFE to wait for env initialization
 (async () => {
@@ -16,6 +17,20 @@ import { createSocketAuthMiddleware } from './src/lib/socketAuth';
   await ensureEnvInitialized();
 
   const logger = createModuleLogger('socket-server');
+
+  // Secret that this server's own route handlers send to the internal
+  // /api/toast and /api/socket-delegation-status endpoints below. Generated
+  // per process unless PRIMER_INTERNAL_API_SECRET is set.
+  ensureInternalApiSecret();
+
+  // Reject callers of the internal endpoints that don't carry the secret.
+  const rejectUnlessInternal = (req: import('http').IncomingMessage, res: import('http').ServerResponse): boolean => {
+    if (isInternalApiRequest(req.headers)) return false;
+    logger.warn({ path: req.url }, 'Rejected internal endpoint request without valid secret');
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Unauthorized' }));
+    return true;
+  };
 
   const dev = env.NODE_ENV !== 'production';
   const hostname = 'localhost';
@@ -75,6 +90,8 @@ app.prepare().then(() => {
       
       // Handle toast notification endpoint
       if (parsedUrl.pathname === '/api/toast' && req.method === 'POST') {
+        // Internal-only: called by this server's backend agent code.
+        if (rejectUnlessInternal(req, res)) return;
         let body = '';
         req.on('data', chunk => {
           body += chunk.toString();
@@ -114,6 +131,8 @@ app.prepare().then(() => {
 
       // Handle delegation status update endpoint
       if (parsedUrl.pathname === '/api/socket-delegation-status' && req.method === 'POST') {
+        // Internal-only: called by this server's backend agent code.
+        if (rejectUnlessInternal(req, res)) return;
         let body = '';
         req.on('data', chunk => {
           body += chunk.toString();
@@ -252,23 +271,69 @@ app.prepare().then(() => {
 
     // Permission checks for this socket. Identity comes only from
     // socket.data.userEmail (set by the handshake auth middleware).
-    const { canRunAdminAgent, createExperienceAccessChecker } = await import('./src/lib/socketAuthorization');
+    const {
+      canRunAdminAgent,
+      checkAdminAgentTarget,
+      createExperienceAccessChecker,
+      createSessionAccessChecker,
+    } = await import('./src/lib/socketAuthorization');
     const canUseExperience = createExperienceAccessChecker(() => socket.data.userEmail);
-    const denyUnauthorizedTool = (callId: string, experienceId: unknown) => {
+    const canUseSession = createSessionAccessChecker(() => socket.data.userEmail);
+    const denyUnauthorizedTool = (
+      callId: string,
+      experienceId: unknown,
+      reason: 'experience' | 'session' = 'experience',
+      sessionId?: unknown
+    ) => {
       logger.warn(
-        { socketId: socket.id, userEmail: socket.data.userEmail, experienceId },
-        'Socket event denied: no access to experience'
+        { socketId: socket.id, userEmail: socket.data.userEmail, experienceId, sessionId },
+        reason === 'session'
+          ? 'Socket event denied: session not owned by user'
+          : 'Socket event denied: no access to experience'
       );
       socket.emit('tool.response', {
         callId,
         status: 'error',
-        data: { error: 'You do not have access to this experience' }
+        data: {
+          error: reason === 'session'
+            ? 'You do not have access to this session'
+            : 'You do not have access to this experience'
+        }
       });
     };
 
+    // Only adopt the client's experienceId if the signed-in user may play it.
+    const requestedExperienceId = socket.handshake.auth.experienceId;
+    let existingExperienceId: string | undefined;
+    if (requestedExperienceId) {
+      if (await canUseExperience(requestedExperienceId)) {
+        existingExperienceId = requestedExperienceId;
+      } else {
+        logger.warn(
+          { socketId: socket.id, userEmail: socket.data.userEmail, experienceId: requestedExperienceId },
+          'Ignoring handshake experienceId: no access to experience'
+        );
+      }
+    }
+
     // Handle session restoration - sessions should only be created through the /play/ route
     // The socket server should ONLY adopt existing session IDs, never create new ones
-    const existingSessionId = socket.handshake.auth.sessionId;
+    // The session is only adopted if it belongs to the signed-in user (checked
+    // against the owner recorded in session.json for this experience).
+    // Otherwise the socket stays session-less: it can't read the session's
+    // notes or data, or receive its toasts and delegation status.
+    const requestedSessionId = socket.handshake.auth.sessionId;
+    let existingSessionId: string | undefined;
+    if (requestedSessionId) {
+      if (existingExperienceId && await canUseSession(existingExperienceId, requestedSessionId)) {
+        existingSessionId = requestedSessionId;
+      } else {
+        logger.warn(
+          { socketId: socket.id, userEmail: socket.data.userEmail, experienceId: existingExperienceId, sessionId: requestedSessionId },
+          'Ignoring handshake sessionId: not owned by user for this experience'
+        );
+      }
+    }
     if (existingSessionId) {
       const existingSession = sessionStore.get(existingSessionId);
       if (existingSession) {
@@ -302,20 +367,8 @@ app.prepare().then(() => {
       } : null
     });
 
-    // Sync notes on connection if we have both sessionId and experienceId.
-    // Only adopt the client's experienceId if the signed-in user may play it.
-    const requestedExperienceId = socket.handshake.auth.experienceId;
-    let existingExperienceId: string | undefined;
-    if (requestedExperienceId) {
-      if (await canUseExperience(requestedExperienceId)) {
-        existingExperienceId = requestedExperienceId;
-      } else {
-        logger.warn(
-          { socketId: socket.id, userEmail: socket.data.userEmail, experienceId: requestedExperienceId },
-          'Ignoring handshake experienceId: no access to experience'
-        );
-      }
-    }
+    // Sync notes on connection if we have both sessionId and experienceId
+    // (both verified above).
     const sessionIdForSync = socket.data.sessionId;
     if (sessionIdForSync && existingExperienceId) {
       socket.data.experienceId = existingExperienceId;
@@ -411,12 +464,24 @@ app.prepare().then(() => {
         
         // Create a context for the tool execution
         // Get sessionId and experienceId from socket data or event data
-        const sessionId = socket.data.sessionId || data.sessionId;
+        // sessionId comes only from the handshake, where its owner was
+        // verified. data.sessionId is ignored: the client sends the
+        // placeholder 'current-session', and trusting it would let a caller
+        // name another user's session.
+        const sessionId = socket.data.sessionId;
         const experienceId = data.experienceId || socket.data.experienceId;
 
         // The signed-in user must have access to the experience the tool acts on.
         if (experienceId && !(await canUseExperience(experienceId))) {
           denyUnauthorizedTool(data.callId, experienceId);
+          return;
+        }
+
+        // ...and own the session in *that* experience (data.experienceId may
+        // differ from the handshake's). Cached, so this is free in the
+        // normal case where the pair matches the handshake.
+        if (experienceId && sessionId && !(await canUseSession(experienceId, sessionId))) {
+          denyUnauthorizedTool(data.callId, experienceId, 'session', sessionId);
           return;
         }
         
@@ -698,9 +763,14 @@ app.prepare().then(() => {
         delegationId: data.delegationId 
       }, 'Received agent.delegate from client');
 
-      // The signed-in user must have access to the experience being delegated in.
+      // The signed-in user must have access to the experience being delegated
+      // in, and own the session the delegation reads and writes.
       if (!(await canUseExperience(data.experienceId))) {
         denyUnauthorizedTool(data.callId, data.experienceId);
+        return;
+      }
+      if (!(await canUseSession(data.experienceId, data.sessionId))) {
+        denyUnauthorizedTool(data.callId, data.experienceId, 'session', data.sessionId);
         return;
       }
       
@@ -758,6 +828,22 @@ app.prepare().then(() => {
           status: 'error',
           error: 'You do not have permission to run this agent',
         });
+        if (typeof ack === 'function') {
+          ack({ received: true });
+        }
+        return;
+      }
+
+      // The session and class the run targets must belong to this experience,
+      // so an authorized class manager can't point the agent at another
+      // experience's data. (classId is copied into toolContext below.)
+      const targetError = await checkAdminAgentTarget({ experienceId, sessionId, classId });
+      if (targetError) {
+        logger.warn(
+          { socketId: socket.id, userEmail: socket.data.userEmail, experienceId, sessionId, classId },
+          `agent.run denied: ${targetError}`
+        );
+        socket.emit('agent.run:complete', { runId, status: 'error', error: targetError });
         if (typeof ack === 'function') {
           ack({ received: true });
         }

@@ -1,5 +1,6 @@
 import { createModuleLogger } from '@/lib/logger';
 import { env } from '@/config/env';
+import { internalApiHeaders } from '@/lib/internalApiAuth';
 
 const logger = createModuleLogger('backend-agent-toast');
 
@@ -48,6 +49,7 @@ export async function sendToastNotification(sessionId: string, message: string, 
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...internalApiHeaders(),
       },
       body: JSON.stringify({
         sessionId,
